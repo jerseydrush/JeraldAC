@@ -1,6 +1,6 @@
 # 🖱️ JeraldAC (Jerald Auto Clicker)
 
-[![Last update](https://img.shields.io/badge/1.0.2-0067C0.svg)](https://github.com/jerseydrush/JeraldAC)
+[![Last update](https://img.shields.io/badge/version-1.0.2-0067C0.svg)](https://github.com/jerseydrush/JeraldAC)
 [![License](https://img.shields.io/badge/license-MIT-white.svg)](LICENSE)
 
 [🇺🇸 English](#-english-version) • [🇷🇺 Русский](#-русская-версия)
