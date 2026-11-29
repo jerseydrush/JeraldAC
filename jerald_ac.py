@@ -5,6 +5,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
+import webbrowser
 from PIL import Image, ImageDraw, ImageTk
 from pynput import keyboard, mouse
 
@@ -18,6 +19,23 @@ DEFAULT_SETTINGS = {
     "always_on_top": False,
 }
 
+MODIFIER_ALIAS_MAP = {
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "alt_gr": "alt",
+    "cmd_l": "cmd",
+    "cmd_r": "cmd",
+}
+
+US_LAYOUT_KLID = "00000409"
+MAPVK_VK_TO_CHAR = 2
+_US_KEYBOARD_LAYOUT: int | None = None
+_LAYOUT_INIT_DONE = False
+
 
 def set_windows_app_id(app_id: str) -> None:
     """Set explicit AppUserModelID so Windows displays the app icon on the taskbar."""
@@ -26,6 +44,57 @@ def set_windows_app_id(app_id: str) -> None:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
         except Exception:
             pass
+
+
+def _get_us_keyboard_layout() -> int | None:
+    """Load and cache the US English keyboard layout handle on Windows."""
+    global _US_KEYBOARD_LAYOUT, _LAYOUT_INIT_DONE
+    if _LAYOUT_INIT_DONE:
+        return _US_KEYBOARD_LAYOUT
+    _LAYOUT_INIT_DONE = True
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        user32.LoadKeyboardLayoutW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+        user32.LoadKeyboardLayoutW.restype = ctypes.c_void_p
+        hkl = user32.LoadKeyboardLayoutW(US_LAYOUT_KLID, 1)
+        if hkl:
+            _US_KEYBOARD_LAYOUT = int(hkl)
+    except Exception:
+        _US_KEYBOARD_LAYOUT = None
+    return _US_KEYBOARD_LAYOUT
+
+
+def _vk_to_latin_char(vk: int) -> str | None:
+    """Map a Windows virtual-key code to a lowercase Latin character if possible."""
+    if 65 <= vk <= 90:
+        return chr(vk).lower()
+    if 48 <= vk <= 57:
+        return chr(vk)
+
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            hkl = _get_us_keyboard_layout()
+            if hkl:
+                user32.MapVirtualKeyExW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+                user32.MapVirtualKeyExW.restype = ctypes.c_uint
+                mapped = user32.MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, hkl)
+            else:
+                user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+                user32.MapVirtualKeyW.restype = ctypes.c_uint
+                mapped = user32.MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR)
+
+            ch_code = mapped & 0xFFFF
+            if ch_code >= 32:
+                ch = chr(ch_code).lower()
+                if ch.isascii() and ch.isprintable():
+                    return ch
+        except Exception:
+            pass
+
+    return None
 
 
 def get_app_dir() -> str:
@@ -41,53 +110,75 @@ def resource_path(relative_path: str) -> str:
     return os.path.join(base_path, relative_path)
 
 
-def serialize_key(key: keyboard.Key | keyboard.KeyCode) -> str:
-    """Convert a pynput key object into a storable string representation."""
+def normalize_key_token(key: keyboard.Key | keyboard.KeyCode) -> str | None:
+    """Normalize a pynput key into a canonical Latin-based token string."""
     if isinstance(key, keyboard.Key):
-        return f"Key.{key.name}"
+        canonical_name = MODIFIER_ALIAS_MAP.get(key.name, key.name)
+        return f"Key.{canonical_name}"
+
     if isinstance(key, keyboard.KeyCode):
+        if key.vk is not None:
+            latin_from_vk = _vk_to_latin_char(key.vk)
+            if latin_from_vk is not None:
+                return f"Char.{latin_from_vk}"
+
         if key.char is not None and key.char.isprintable():
-            return f"Char.{key.char.lower()}"
+            ch = key.char.lower()
+            if ch.isascii():
+                return f"Char.{ch}"
+
         if key.vk is not None:
             return f"VK.{key.vk}"
-    return "Key.f6"
+
+    return None
 
 
-def format_key_label(key_str: str) -> str:
-    """Format a serialized key string into a clean human-readable label."""
-    if key_str.startswith("Key."):
-        name = key_str.split(".", 1)[1]
+def serialize_combo(keys: set[str]) -> str:
+    """Serialize a set of key tokens into a deterministic combination string."""
+    if not keys:
+        return "Key.f6"
+
+    def sort_key(token: str) -> tuple[int, str]:
+        if token.startswith("Key.") and token.split(".", 1)[1] in ("ctrl", "shift", "alt", "cmd"):
+            return (0, token)
+        if token.startswith("Key."):
+            return (1, token)
+        return (2, token)
+
+    return "+".join(sorted(keys, key=sort_key))
+
+
+def format_single_token(token: str) -> str:
+    """Format a single key token into a human-readable Latin label."""
+    if token.startswith("Key."):
+        name = token.split(".", 1)[1]
         if name.startswith("f") and name[1:].isdigit():
             return name.upper()
+        if name in ("ctrl", "alt", "shift", "cmd"):
+            return name.capitalize()
         return name.replace("_", " ").title()
-    if key_str.startswith("Char."):
-        ch = key_str.split(".", 1)[1]
-        return ch.upper() if len(ch) == 1 else ch
-    if key_str.startswith("VK."):
-        return f"VK {key_str.split('.', 1)[1]}"
+    if token.startswith("Char."):
+        ch = token.split(".", 1)[1]
+        if ch.isascii():
+            return ch.upper() if len(ch) == 1 else ch
+        return "Key"
+    if token.startswith("VK."):
+        return f"VK {token.split('.', 1)[1]}"
     return "F6"
 
 
-def key_matches_serialized(key: keyboard.Key | keyboard.KeyCode, target_str: str) -> bool:
-    """Check whether an incoming pynput key event matches the configured hotkey."""
-    if target_str.startswith("Key."):
-        expected_name = target_str.split(".", 1)[1]
-        return isinstance(key, keyboard.Key) and key.name == expected_name
+def format_key_label(hotkey_str: str) -> str:
+    """Format a serialized hotkey or combination string for display."""
+    parts = [p.strip() for p in hotkey_str.split("+") if p.strip()]
+    if not parts:
+        return "F6"
+    return " + ".join(format_single_token(p) for p in parts)
 
-    if target_str.startswith("Char."):
-        expected_char = target_str.split(".", 1)[1].lower()
-        if isinstance(key, keyboard.KeyCode) and key.char is not None:
-            return key.char.lower() == expected_char
-        return False
 
-    if target_str.startswith("VK."):
-        try:
-            expected_vk = int(target_str.split(".", 1)[1])
-        except ValueError:
-            return False
-        return isinstance(key, keyboard.KeyCode) and key.vk == expected_vk
-
-    return False
+def parse_combo_tokens(hotkey_str: str) -> set[str]:
+    """Split a serialized hotkey string into individual key tokens."""
+    tokens = {p.strip() for p in hotkey_str.split("+") if p.strip()}
+    return tokens or {"Key.f6"}
 
 
 class Win11IconFactory:
@@ -145,7 +236,6 @@ class Win11IconFactory:
         if checked:
             fill_color = "#1975D2" if hovered else "#0067C0"
             draw.rounded_rectangle([pad, pad, s - pad, s - pad], radius=radius, fill=fill_color)
-            # Crisp Win11 checkmark
             p1 = (int(5.0 * scale), int(9.3 * scale))
             p2 = (int(7.8 * scale), int(12.2 * scale))
             p3 = (int(13.2 * scale), int(6.2 * scale))
@@ -296,11 +386,14 @@ class JeraldAC:
     BORDER_COLOR = "#383838"
     TEXT_PRIMARY = "#F3F3F3"
     TEXT_SECONDARY = "#A6A6A6"
+    TEXT_SUBTLE = "#6E6E6E"
+    TEXT_SUBTLE_HOVER = "#9A9A9A"
     ACCENT_BLUE = "#0067C0"
     ACCENT_BLUE_HOVER = "#1975D2"
     ACCENT_BLUE_ACTIVE = "#005A9E"
     STATUS_ON = "#6CCB5F"
     STATUS_OFF = "#FF6B6B"
+    START_BUTTON_DELAY_SEC = 1.0
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -320,14 +413,24 @@ class JeraldAC:
         self.tk_icon_photo: ImageTk.PhotoImage | None = None
         self.win11_icons = Win11IconFactory()
 
+        self._state_lock = threading.Lock()
+        self._held_keys: set[str] = set()
+        self._capture_keys: set[str] = set()
+        self._combo_triggered = False
+        self._ui_refresh_pending = False
+
+        _get_us_keyboard_layout()
         self._apply_window_icon()
         self._configure_styles()
         self._build_ui()
         self._apply_loaded_settings_to_ui()
-        self._center_window(390, 645)
+        self._center_window(390, 665)
 
-        # Global keyboard listener for hotkey toggling and rebinding
-        self.kb_listener = keyboard.Listener(on_press=self._on_key_press)
+        # Global keyboard listener for single-key or combination hotkey toggling and rebinding
+        self.kb_listener = keyboard.Listener(
+            on_press=self._on_key_press,
+            on_release=self._on_key_release,
+        )
         self.kb_listener.daemon = True
         self.kb_listener.start()
 
@@ -378,7 +481,6 @@ class JeraldAC:
         except tk.TclError:
             pass
 
-        # Additional Tk iconphoto fallback for reliable window/taskbar rendering
         try:
             img = Image.open(icon_path)
             self.tk_icon_photo = ImageTk.PhotoImage(img)
@@ -412,10 +514,48 @@ class JeraldAC:
             font=("Segoe UI", 10),
         )
 
+    def _bind_corner_link(self, widget: tk.Widget, url: str) -> None:
+        """Attach click-to-open and hover hand-cursor handlers to a corner label."""
+        widget.bind("<Button-1>", lambda _event, target=url: webbrowser.open(target))
+        widget.bind(
+            "<Enter>",
+            lambda _event, lbl=widget: lbl.config(cursor="hand2", fg=self.TEXT_SUBTLE_HOVER),
+        )
+        widget.bind(
+            "<Leave>",
+            lambda _event, lbl=widget: lbl.config(cursor="", fg=self.TEXT_SUBTLE),
+        )
+
     def _build_ui(self) -> None:
         """Construct the JeraldAC user interface."""
-        outer = tk.Frame(self.root, bg=self.BG_MAIN, padx=18, pady=16)
+        outer = tk.Frame(self.root, bg=self.BG_MAIN, padx=18, pady=12)
         outer.pack(fill=tk.BOTH, expand=True)
+
+        # Top corner links: left ("Jersey Drush") and right ("v1.0.2")
+        top_links_row = tk.Frame(outer, bg=self.BG_MAIN)
+        top_links_row.pack(fill=tk.X, pady=(0, 4))
+
+        author_lbl = tk.Label(
+            top_links_row,
+            text="Jersey Drush",
+            font=("Segoe UI", 8),
+            fg=self.TEXT_SUBTLE,
+            bg=self.BG_MAIN,
+            anchor="nw",
+        )
+        author_lbl.pack(side=tk.LEFT)
+        self._bind_corner_link(author_lbl, "https://github.com/jerseydrush")
+
+        version_lbl = tk.Label(
+            top_links_row,
+            text="v1.0.2",
+            font=("Segoe UI", 8),
+            fg=self.TEXT_SUBTLE,
+            bg=self.BG_MAIN,
+            anchor="ne",
+        )
+        version_lbl.pack(side=tk.RIGHT)
+        self._bind_corner_link(version_lbl, "https://github.com/jerseydrush/JeraldAC/releases")
 
         # Centered banner image above controls
         img_container = tk.Frame(outer, bg=self.BG_MAIN)
@@ -640,7 +780,7 @@ class JeraldAC:
         self.toggle_btn = tk.Button(
             outer,
             text="Start Clicking",
-            command=self.toggle_clicking,
+            command=self._on_start_button_click,
             bg=self.ACCENT_BLUE,
             fg="#FFFFFF",
             activebackground=self.ACCENT_BLUE_ACTIVE,
@@ -684,9 +824,32 @@ class JeraldAC:
 
         self._refresh_hotkey_labels()
 
+    def _schedule_hotkey_label_refresh(self) -> None:
+        """Coalesce UI label updates from the listener thread to avoid flooding Tk."""
+        with self._state_lock:
+            if self._ui_refresh_pending:
+                return
+            self._ui_refresh_pending = True
+
+        try:
+            self.root.after(0, self._flush_hotkey_label_refresh)
+        except Exception:
+            with self._state_lock:
+                self._ui_refresh_pending = False
+
+    def _flush_hotkey_label_refresh(self) -> None:
+        """Run queued hotkey label refresh on the main Tk thread."""
+        with self._state_lock:
+            self._ui_refresh_pending = False
+        self._refresh_hotkey_labels()
+
     def _refresh_hotkey_labels(self) -> None:
-        """Update status and action button text to reflect the active hotkey."""
-        key_text = "Press any key..." if self.is_capturing_hotkey else format_key_label(self.hotkey_str)
+        """Update status and action button text to reflect the active hotkey or combination."""
+        with self._state_lock:
+            capturing = self.is_capturing_hotkey
+            live_combo = serialize_combo(self._capture_keys) if self._capture_keys else "Press key/combo..."
+
+        key_text = live_combo if capturing else format_key_label(self.hotkey_str)
         self.hotkey_label_var.set(key_text)
 
         display_key = format_key_label(self.hotkey_str)
@@ -718,17 +881,26 @@ class JeraldAC:
             self.toggle_btn.configure(bg=self.ACCENT_BLUE)
 
     def start_hotkey_capture(self) -> None:
-        """Enter hotkey capture mode so the next pressed key becomes the toggle key."""
+        """Enter hotkey capture mode for a single key or key combination."""
         if self.is_running:
             self.stop_clicking()
-        self.is_capturing_hotkey = True
+        with self._state_lock:
+            self.is_capturing_hotkey = True
+            self._capture_keys.clear()
+            self._held_keys.clear()
+            self._combo_triggered = False
+            self._ui_refresh_pending = False
         self.bind_btn.configure(text="Waiting...", bg=self.ACCENT_BLUE_ACTIVE)
         self._refresh_hotkey_labels()
 
-    def _finish_hotkey_capture(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        """Save newly captured key as the toggle hotkey and exit capture mode."""
-        self.hotkey_str = serialize_key(key)
-        self.is_capturing_hotkey = False
+    def _finish_hotkey_capture(self, captured_combo_str: str) -> None:
+        """Save newly captured key/combination and exit capture mode."""
+        with self._state_lock:
+            self.hotkey_str = captured_combo_str
+            self.is_capturing_hotkey = False
+            self._capture_keys.clear()
+            self._combo_triggered = False
+            self._ui_refresh_pending = False
         self.bind_btn.configure(text="Change Key", bg=self.ACCENT_BLUE)
         self._save_settings()
         self._refresh_hotkey_labels()
@@ -745,26 +917,76 @@ class JeraldAC:
             ms = 0.0
 
         total = sec + (ms / 1000.0)
-        # Keep a tiny minimum delay so the UI and hotkey thread remain responsive
         return max(0.005, total)
 
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        """Handle hotkey rebinding or toggle autoclicking on the configured hotkey."""
-        if self.is_capturing_hotkey:
-            self.root.after(0, lambda k=key: self._finish_hotkey_capture(k))
+        """Track held keys, capture combinations, or toggle clicking when matched."""
+        token = normalize_key_token(key)
+        if token is None:
             return
 
-        if key_matches_serialized(key, self.hotkey_str):
-            self.root.after(0, self.toggle_clicking)
+        should_toggle = False
+        should_refresh_capture = False
+
+        with self._state_lock:
+            was_held = token in self._held_keys
+            self._held_keys.add(token)
+
+            if self.is_capturing_hotkey:
+                if token not in self._capture_keys:
+                    self._capture_keys.add(token)
+                    should_refresh_capture = True
+            else:
+                required = parse_combo_tokens(self.hotkey_str)
+                if not was_held and required.issubset(self._held_keys) and not self._combo_triggered:
+                    self._combo_triggered = True
+                    should_toggle = True
+
+        if should_refresh_capture:
+            self._schedule_hotkey_label_refresh()
+        elif should_toggle:
+            try:
+                self.root.after(0, self.toggle_clicking)
+            except Exception:
+                pass
+
+    def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode) -> None:
+        """Finalize captured key combination when keys are released."""
+        token = normalize_key_token(key)
+
+        combo_to_save: str | None = None
+        with self._state_lock:
+            if token is not None:
+                self._held_keys.discard(token)
+
+            required = parse_combo_tokens(self.hotkey_str)
+            if not required.issubset(self._held_keys):
+                self._combo_triggered = False
+
+            if self.is_capturing_hotkey and self._capture_keys and not self._held_keys:
+                combo_to_save = serialize_combo(self._capture_keys)
+
+        if combo_to_save is not None:
+            try:
+                self.root.after(0, lambda s=combo_to_save: self._finish_hotkey_capture(s))
+            except Exception:
+                pass
+
+    def _on_start_button_click(self) -> None:
+        """Handle clicks on the Start/Stop button with a 1-second startup delay."""
+        if self.is_running:
+            self.stop_clicking()
+        else:
+            self.start_clicking(initial_delay=self.START_BUTTON_DELAY_SEC)
 
     def toggle_clicking(self) -> None:
         """Switch between active and stopped autoclicker states."""
         if self.is_running:
             self.stop_clicking()
         else:
-            self.start_clicking()
+            self.start_clicking(initial_delay=0.0)
 
-    def start_clicking(self) -> None:
+    def start_clicking(self, initial_delay: float = 0.0) -> None:
         """Start the background autoclicker loop."""
         if self.is_running or self.is_capturing_hotkey:
             return
@@ -781,7 +1003,7 @@ class JeraldAC:
 
         self.click_thread = threading.Thread(
             target=self._click_loop,
-            args=(delay, mode),
+            args=(delay, mode, initial_delay),
             daemon=True,
         )
         self.click_thread.start()
@@ -794,15 +1016,17 @@ class JeraldAC:
         self.toggle_btn.configure(bg=self.ACCENT_BLUE)
         self._refresh_hotkey_labels()
 
-    def _click_loop(self, delay: float, mode: str) -> None:
-        """Execute mouse clicks at the configured interval."""
+    def _click_loop(self, delay: float, mode: str, initial_delay: float = 0.0) -> None:
+        """Execute mouse clicks at the configured interval after an optional initial delay."""
+        if initial_delay > 0.0 and self.stop_event.wait(initial_delay):
+            return
+
         while not self.stop_event.is_set():
             if mode == "left":
                 self.mouse_controller.click(mouse.Button.left, 1)
             elif mode == "right":
                 self.mouse_controller.click(mouse.Button.right, 1)
             elif mode == "both":
-                # Press both buttons as close together as possible, then release
                 self.mouse_controller.press(mouse.Button.left)
                 self.mouse_controller.press(mouse.Button.right)
                 self.mouse_controller.release(mouse.Button.left)
