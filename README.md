@@ -3,11 +3,11 @@
 [![Last update](https://img.shields.io/badge/version-1.0.2-0067C0.svg)](https://github.com/jerseydrush/JeraldAC)
 [![License](https://img.shields.io/badge/license-MIT-white.svg)](LICENSE)
 
-[🇺🇸 English](#-english-version) • [🇷🇺 Русский](#-русская-версия)
+[English](#-english) • [Русский](#-русский)
 
 ---
 
-## 🇺🇸 English Version
+## English
 
 A lightweight, fast, and customizable desktop auto clicker built with Python, `tkinter`, `pynput`, and `Pillow`. **JeraldAC** features a Windows 11-inspired dark interface with blue accents, full compatibility with both Windows 10 and Windows 11, global hotkey toggling, multiple mouse click modes, an **Always on Top** option, and automatic settings persistence.
 
@@ -80,7 +80,7 @@ py -3.11 -m PyInstaller --noconsole --onefile --name JeraldAC --version-file ver
 
 ---
 
-## 🇷🇺 Русская версия
+## Русский
 
 Лёгкий, быстрый и настраиваемый авто-кликер для Windows, написанный на Python с использованием `tkinter`, `pynput` и `Pillow`. **JeraldAC** выполнен в тёмной теме с синими акцентами в стиле Windows 11, стабильно работает как на Windows 10, так и на Windows 11, поддерживает глобальную горячую клавишу включения/выключения, разные режимы клика, режим **поверх всех окон** и автоматическое сохранение настроек.
 
