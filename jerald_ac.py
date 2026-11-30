@@ -14,7 +14,11 @@ APP_USER_MODEL_ID = "JeraldAC.App.1"
 DEFAULT_SETTINGS = {
     "sec": "0",
     "ms": "100",
+    "duration_sec": "0",
+    "duration_ms": "50",
     "mode": "left",
+    "input_mode": "mouse",
+    "keyboard_key": "Key.space",
     "hotkey": "Key.f6",
     "always_on_top": False,
 }
@@ -110,7 +114,7 @@ def resource_path(relative_path: str) -> str:
     return os.path.join(base_path, relative_path)
 
 
-def normalize_key_token(key: keyboard.Key | keyboard.KeyCode) -> str | None:
+def normalize_key_token(key: keyboard.Key | keyboard.KeyCode | None) -> str | None:
     """Normalize a pynput key into a canonical Latin-based token string."""
     if isinstance(key, keyboard.Key):
         canonical_name = MODIFIER_ALIAS_MAP.get(key.name, key.name)
@@ -138,14 +142,23 @@ def serialize_combo(keys: set[str]) -> str:
     if not keys:
         return "Key.f6"
 
-    def sort_key(token: str) -> tuple[int, str]:
-        if token.startswith("Key.") and token.split(".", 1)[1] in ("ctrl", "shift", "alt", "cmd"):
-            return (0, token)
-        if token.startswith("Key."):
-            return (1, token)
-        return (2, token)
+    return "+".join(sorted(keys, key=sort_key_token))
 
-    return "+".join(sorted(keys, key=sort_key))
+
+def sort_key_token(token: str) -> tuple[int, str]:
+    """Order modifiers before other named keys and character keys."""
+    if token.startswith("Key.") and token.split(".", 1)[1] in ("ctrl", "shift", "alt", "cmd"):
+        return (0, token)
+    if token.startswith("Key."):
+        return (1, token)
+    return (2, token)
+
+
+def format_key_tokens(tokens: list[str] | set[str]) -> str:
+    """Format multiple selected key tokens as a readable key combination."""
+    if not tokens:
+        return "Space"
+    return " + ".join(format_single_token(token) for token in sorted(tokens, key=sort_key_token))
 
 
 def format_single_token(token: str) -> str:
@@ -179,6 +192,29 @@ def parse_combo_tokens(hotkey_str: str) -> set[str]:
     """Split a serialized hotkey string into individual key tokens."""
     tokens = {p.strip() for p in hotkey_str.split("+") if p.strip()}
     return tokens or {"Key.f6"}
+
+
+def key_from_token(token: str) -> keyboard.Key | keyboard.KeyCode | None:
+    """Convert a normalized key token into a pynput key value."""
+    if token.startswith("Key."):
+        try:
+            return keyboard.Key[token.split(".", 1)[1]]
+        except KeyError:
+            return None
+
+    if token.startswith("Char."):
+        char = token.split(".", 1)[1]
+        if len(char) == 1:
+            return keyboard.KeyCode.from_char(char)
+        return None
+
+    if token.startswith("VK."):
+        try:
+            return keyboard.KeyCode.from_vk(int(token.split(".", 1)[1]))
+        except ValueError:
+            return None
+
+    return None
 
 
 class Win11IconFactory:
@@ -394,27 +430,48 @@ class JeraldAC:
     STATUS_ON = "#6CCB5F"
     STATUS_OFF = "#FF6B6B"
     START_BUTTON_DELAY_SEC = 1.0
+    SHADOW_RESTORE_DELAY_MS = 200
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        self.root.withdraw()
         self.root.title("JeraldAC")
         self.root.configure(bg=self.BG_MAIN)
         self.root.resizable(False, False)
 
         self.settings_path = os.path.join(get_app_dir(), "settings.json")
         self.settings = self._load_settings()
-        self.hotkey_str = self.settings.get("hotkey", DEFAULT_SETTINGS["hotkey"])
+        self.hotkey_str: str = str(self.settings.get("hotkey", DEFAULT_SETTINGS["hotkey"]))
 
         self.is_running = False
         self.is_capturing_hotkey = False
+        self.is_capturing_click_key = False
+        self.click_key_tokens = self._load_click_key_tokens()
+        self._click_key_capture: set[str] = set()
+        self._scroll_target_y = 0.0
+        self._scroll_animation_id: str | None = None
+        self._scrollbar_first = 0.0
+        self._scrollbar_last = 1.0
+        self._scrollbar_thumb_top = 0.0
+        self._scrollbar_thumb_height = 0.0
+        self._scrollbar_drag_offset: float | None = None
+        self._scrollbar_hovered = False
+        self._shadow_overlay_rows: list[tk.Toplevel] = []
+        self._shadow_geometry: tuple[int, int, int, int] | None = None
+        self._shadow_height = 0
+        self._shadow_restore_after_id: str | None = None
+        self._shadow_restore_pending = False
+        self._footer_shadow_visible = False
         self.stop_event = threading.Event()
         self.click_thread: threading.Thread | None = None
         self.mouse_controller = mouse.Controller()
+        self.keyboard_controller = keyboard.Controller()
         self.tk_icon_photo: ImageTk.PhotoImage | None = None
         self.win11_icons = Win11IconFactory()
 
         self._state_lock = threading.Lock()
         self._held_keys: set[str] = set()
+        self._generated_key_tokens: set[str] = set()
         self._capture_keys: set[str] = set()
         self._combo_triggered = False
         self._ui_refresh_pending = False
@@ -424,7 +481,17 @@ class JeraldAC:
         self._configure_styles()
         self._build_ui()
         self._apply_loaded_settings_to_ui()
-        self._center_window(390, 665)
+        self._center_window(390, 650)
+
+        self.root.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.bind("<Button-4>", lambda event: self._on_mousewheel(event, -1))
+        self.root.bind("<Button-5>", lambda event: self._on_mousewheel(event, 1))
+        self.root.bind("<Configure>", self._on_root_configure)
+        self.root.bind("<Map>", self._on_root_map)
+        self.root.bind("<Unmap>", self._on_root_unmap)
+        self.root.after_idle(
+            lambda: self._on_scrollbar_update(*self.content_canvas.yview())
+        )
 
         # Global keyboard listener for single-key or combination hotkey toggling and rebinding
         self.kb_listener = keyboard.Listener(
@@ -435,6 +502,7 @@ class JeraldAC:
         self.kb_listener.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.deiconify()
 
     def _load_settings(self) -> dict[str, object]:
         """Load saved settings from settings.json or fall back to defaults."""
@@ -444,22 +512,60 @@ class JeraldAC:
                 with open(self.settings_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
-                    for key in ("sec", "ms", "mode", "hotkey"):
+                    for key in (
+                        "sec",
+                        "ms",
+                        "duration_sec",
+                        "duration_ms",
+                        "mode",
+                        "input_mode",
+                        "hotkey",
+                    ):
                         if key in loaded and isinstance(loaded[key], str):
                             data[key] = loaded[key]
+                    if "keyboard_key" in loaded and isinstance(loaded["keyboard_key"], str):
+                        data["keyboard_key"] = loaded["keyboard_key"]
+                    if "keyboard_keys" in loaded and isinstance(loaded["keyboard_keys"], list):
+                        data["keyboard_keys"] = [
+                            token for token in loaded["keyboard_keys"] if isinstance(token, str)
+                        ]
+                    if "input_mode" not in loaded:
+                        legacy_mode = str(loaded.get("mode", "left"))
+                        legacy_keyboard_with_mouse = loaded.get("keyboard_with_mouse") is True
+                        if legacy_mode == "keyboard":
+                            data["input_mode"] = "keyboard"
+                            data["mode"] = "left"
+                        elif legacy_keyboard_with_mouse:
+                            data["input_mode"] = "combined"
                     if "always_on_top" in loaded and isinstance(loaded["always_on_top"], bool):
                         data["always_on_top"] = loaded["always_on_top"]
             except Exception:
                 pass
         return data
 
+    def _load_click_key_tokens(self) -> list[str]:
+        """Load valid keyboard click targets, preserving old single-key settings."""
+        saved = self.settings.get("keyboard_keys")
+        if isinstance(saved, list):
+            tokens = [token for token in saved if isinstance(token, str) and key_from_token(token) is not None]
+        else:
+            legacy_key = str(self.settings.get("keyboard_key", DEFAULT_SETTINGS["keyboard_key"]))
+            tokens = [legacy_key] if key_from_token(legacy_key) is not None else []
+
+        return list(dict.fromkeys(tokens)) or [str(DEFAULT_SETTINGS["keyboard_key"])]
+
     def _save_settings(self) -> None:
-        """Persist current interval, mode, hotkey, and window settings to settings.json."""
+        """Persist timing, input mode, keyboard targets, hotkeys, and window settings."""
         always_on_top = bool(self.always_on_top_var.get()) if hasattr(self, "always_on_top_var") else False
         payload = {
             "sec": self.sec_var.get().strip() or "0",
             "ms": self.ms_var.get().strip() or "100",
+            "duration_sec": self.duration_sec_var.get().strip() or "0",
+            "duration_ms": self.duration_ms_var.get().strip() or "0",
             "mode": self.mode_var.get(),
+            "input_mode": self.input_mode_var.get(),
+            "keyboard_key": self.click_key_tokens[0],
+            "keyboard_keys": self.click_key_tokens,
             "hotkey": getattr(self, "hotkey_str", DEFAULT_SETTINGS["hotkey"]),
             "always_on_top": always_on_top,
         }
@@ -493,9 +599,297 @@ class JeraldAC:
         self.root.update_idletasks()
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
+        width = min(width, screen_w)
+        height = min(height, screen_h)
         pos_x = max(0, (screen_w - width) // 2)
         pos_y = max(0, (screen_h - height) // 2)
         self.root.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+
+    def _update_scroll_region(self, _event: tk.Event | None = None) -> None:
+        """Refresh the scrollable content bounds after layout changes."""
+        self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
+
+    def _resize_scroll_content(self, event: tk.Event) -> None:
+        """Keep the scrollable content fitted to the available canvas width."""
+        self.content_canvas.itemconfigure(self.content_window, width=event.width)
+
+    def _on_mousewheel(self, event: tk.Event, direction: int | None = None) -> str:
+        """Smoothly scroll the settings area using the mouse wheel."""
+        delta = direction * 72 if direction is not None else -event.delta * 0.6
+        bounds = self.content_canvas.bbox("all")
+        if bounds is None:
+            return "break"
+
+        content_height = bounds[3] - bounds[1]
+        max_scroll = max(0, content_height - self.content_canvas.winfo_height())
+        current_target = (
+            self._scroll_target_y
+            if self._scroll_animation_id is not None
+            else self.content_canvas.canvasy(0)
+        )
+        self._scroll_target_y = min(max(current_target + delta, 0), max_scroll)
+        if self._scroll_animation_id is None:
+            self._scroll_animation_id = self.root.after(12, self._animate_scroll)
+        return "break"
+
+    def _animate_scroll(self) -> None:
+        """Ease the canvas toward its requested scroll position."""
+        bounds = self.content_canvas.bbox("all")
+        if bounds is None:
+            self._scroll_animation_id = None
+            return
+
+        content_height = max(1, bounds[3] - bounds[1])
+        max_scroll = max(0, content_height - self.content_canvas.winfo_height())
+        self._scroll_target_y = min(max(self._scroll_target_y, 0), max_scroll)
+        current = self.content_canvas.canvasy(0)
+        distance = self._scroll_target_y - current
+        if abs(distance) < 1:
+            self.content_canvas.yview_moveto(self._scroll_target_y / content_height)
+            self._scroll_animation_id = None
+            return
+
+        next_position = current + distance * 0.35
+        self.content_canvas.yview_moveto(next_position / content_height)
+        self._scroll_animation_id = self.root.after(12, self._animate_scroll)
+
+    def _on_scrollbar_update(self, first: float | str, last: float | str) -> None:
+        """Update the custom scrollbar and the footer fade as the canvas scrolls."""
+        self._scrollbar_first = float(first)
+        self._scrollbar_last = float(last)
+        self._draw_scrollbar()
+        self._set_footer_shadow(self._scrollbar_last < 0.999)
+
+    def _draw_scrollbar(self, _event: tk.Event | None = None) -> None:
+        """Draw a visible rounded thumb in the app's dark Windows-style palette."""
+        canvas = self.scrollbar_canvas
+        canvas.delete("all")
+        width = max(1, canvas.winfo_width())
+        height = canvas.winfo_height()
+        if height <= 8:
+            return
+
+        track_top = 4.0
+        track_bottom = float(height - 4)
+        track_height = track_bottom - track_top
+        view_fraction = min(1.0, max(0.0, self._scrollbar_last - self._scrollbar_first))
+        thumb_height = min(track_height, max(36.0, track_height * view_fraction))
+        thumb_travel = track_height - thumb_height
+        scroll_travel = max(0.0, 1.0 - view_fraction)
+        position = (
+            self._scrollbar_first / scroll_travel * thumb_travel
+            if scroll_travel > 0.0
+            else 0.0
+        )
+        self._scrollbar_thumb_top = track_top + min(thumb_travel, max(0.0, position))
+        self._scrollbar_thumb_height = thumb_height
+
+        center_x = width / 2
+        canvas.create_line(
+            center_x,
+            track_top,
+            center_x,
+            track_bottom,
+            fill="#343436",
+            width=2,
+            capstyle=tk.ROUND,
+        )
+
+        thumb_color = (
+            self.ACCENT_BLUE
+            if self._scrollbar_drag_offset is not None
+            else "#858589" if self._scrollbar_hovered else "#626267"
+        )
+        inset = 4
+        left, right = inset, width - inset
+        radius = min((right - left) / 2, thumb_height / 2)
+        top = self._scrollbar_thumb_top
+        bottom = top + thumb_height
+        if thumb_height <= 2 * radius:
+            canvas.create_oval(left, top, right, bottom, fill=thumb_color, outline="")
+        else:
+            canvas.create_rectangle(
+                left,
+                top + radius,
+                right,
+                bottom - radius,
+                fill=thumb_color,
+                outline="",
+            )
+            canvas.create_oval(left, top, right, top + 2 * radius, fill=thumb_color, outline="")
+            canvas.create_oval(left, bottom - 2 * radius, right, bottom, fill=thumb_color, outline="")
+
+    def _move_scrollbar_thumb(self, pointer_y: float, drag_offset: float) -> None:
+        track_top = 4.0
+        track_bottom = float(max(4, self.scrollbar_canvas.winfo_height() - 4))
+        thumb_travel = max(0.0, track_bottom - track_top - self._scrollbar_thumb_height)
+        scroll_travel = max(0.0, 1.0 - (self._scrollbar_last - self._scrollbar_first))
+        if thumb_travel == 0.0 or scroll_travel == 0.0:
+            return
+
+        thumb_top = min(
+            track_top + thumb_travel,
+            max(track_top, pointer_y - drag_offset),
+        )
+        fraction = ((thumb_top - track_top) / thumb_travel) * scroll_travel
+        self.content_canvas.yview_moveto(fraction)
+
+    def _on_scrollbar_press(self, event: tk.Event) -> str:
+        if self._scroll_animation_id is not None:
+            self.root.after_cancel(self._scroll_animation_id)
+            self._scroll_animation_id = None
+        self._scroll_target_y = self.content_canvas.canvasy(0)
+
+        if self._scrollbar_thumb_top <= event.y <= (
+            self._scrollbar_thumb_top + self._scrollbar_thumb_height
+        ):
+            self._scrollbar_drag_offset = event.y - self._scrollbar_thumb_top
+        else:
+            self._scrollbar_drag_offset = self._scrollbar_thumb_height / 2
+            self._move_scrollbar_thumb(event.y, self._scrollbar_drag_offset)
+        self._draw_scrollbar()
+        return "break"
+
+    def _on_scrollbar_motion(self, event: tk.Event) -> str:
+        if self._scrollbar_drag_offset is not None:
+            self._move_scrollbar_thumb(event.y, self._scrollbar_drag_offset)
+        return "break"
+
+    def _on_scrollbar_release(self, _event: tk.Event) -> None:
+        self._scrollbar_drag_offset = None
+        self._scroll_target_y = self.content_canvas.canvasy(0)
+        self._draw_scrollbar()
+
+    def _on_scrollbar_enter(self, _event: tk.Event) -> None:
+        self._scrollbar_hovered = True
+        self._draw_scrollbar()
+
+    def _on_scrollbar_leave(self, _event: tk.Event) -> None:
+        self._scrollbar_hovered = False
+        self._draw_scrollbar()
+
+    def _create_shadow_overlay_row(self) -> tk.Toplevel:
+        """Create a click-through translucent strip for the Windows footer fade."""
+        row = tk.Toplevel(self.root)
+        row.withdraw()
+        row.overrideredirect(True)
+        row.transient(self.root)
+        row.configure(bg=self.BG_MAIN)
+        row.attributes("-topmost", bool(self.always_on_top_var.get()))
+        row.attributes("-alpha", 0.0)
+        tk.Frame(row, bg=self.BG_MAIN, bd=0, highlightthickness=0).pack(
+            fill=tk.BOTH,
+            expand=True,
+        )
+        row.update_idletasks()
+
+        if sys.platform == "win32":
+            user32 = ctypes.windll.user32
+            hwnd = int(row.frame(), 0)
+            get_style = user32.GetWindowLongPtrW
+            get_style.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            get_style.restype = ctypes.c_ssize_t
+            set_style = user32.SetWindowLongPtrW
+            set_style.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            set_style.restype = ctypes.c_ssize_t
+            ex_style = get_style(hwnd, -20)
+            set_style(hwnd, -20, ex_style | 0x00080000 | 0x00000020 | 0x08000000)
+
+        return row
+
+    def _set_footer_shadow(self, visible: bool) -> None:
+        """Fade the scrollable content into the app background above the button."""
+        was_visible = self._footer_shadow_visible
+        self._footer_shadow_visible = visible
+        if sys.platform != "win32":
+            return
+        if self.root.state() == "withdrawn":
+            return
+        if self._shadow_restore_pending:
+            return
+
+        if not visible:
+            if was_visible:
+                for row in self._shadow_overlay_rows:
+                    row.withdraw()
+                self._shadow_geometry = None
+            return
+        if self.root.state() != "normal":
+            for row in self._shadow_overlay_rows:
+                row.withdraw()
+            self._shadow_geometry = None
+            return
+
+        button_height = self.toggle_btn.winfo_height()
+        if button_height <= 1:
+            button_height = self.toggle_btn.winfo_reqheight()
+        shadow_height = max(1, button_height // 2)
+
+        while len(self._shadow_overlay_rows) < shadow_height:
+            self._shadow_overlay_rows.append(self._create_shadow_overlay_row())
+        while len(self._shadow_overlay_rows) > shadow_height:
+            self._shadow_overlay_rows.pop().destroy()
+
+        x = self.toggle_btn.winfo_rootx()
+        y = self.toggle_btn.winfo_rooty() - shadow_height
+        width = max(1, self.toggle_btn.winfo_width())
+        geometry = (x, y, width, shadow_height)
+        if shadow_height != self._shadow_height:
+            for index, row in enumerate(self._shadow_overlay_rows):
+                progress = index / max(1, shadow_height - 1)
+                row.attributes("-alpha", progress ** 0.7)
+            self._shadow_height = shadow_height
+
+        geometry_changed = geometry != self._shadow_geometry
+        for index, row in enumerate(self._shadow_overlay_rows):
+            if geometry_changed:
+                row.geometry(f"{width}x1+{x}+{y + index}")
+            was_viewable = row.winfo_viewable()
+            if not was_viewable:
+                row.deiconify()
+            if geometry_changed or not was_viewable or not was_visible:
+                row.lift()
+        if geometry_changed:
+            self._shadow_geometry = geometry
+
+    def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is self.root and self._footer_shadow_visible:
+            if self._shadow_restore_pending:
+                if self.root.state() == "normal":
+                    self._schedule_footer_shadow_restore()
+                return
+            self._shadow_geometry = None
+            self._set_footer_shadow(True)
+
+    def _on_root_map(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._schedule_footer_shadow_restore()
+
+    def _on_root_unmap(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._shadow_restore_pending = True
+            if self._shadow_restore_after_id is not None:
+                self.root.after_cancel(self._shadow_restore_after_id)
+                self._shadow_restore_after_id = None
+            for row in self._shadow_overlay_rows:
+                row.withdraw()
+            self._shadow_geometry = None
+
+    def _schedule_footer_shadow_restore(self) -> None:
+        if self._shadow_restore_after_id is None:
+            self._shadow_restore_after_id = self.root.after(
+                self.SHADOW_RESTORE_DELAY_MS,
+                self._restore_footer_shadow_after_map,
+            )
+
+    def _restore_footer_shadow_after_map(self) -> None:
+        self._shadow_restore_after_id = None
+        if self.root.state() != "normal":
+            return
+        self._shadow_restore_pending = False
+        self._shadow_geometry = None
+        self._apply_always_on_top(bool(self.always_on_top_var.get()))
+        self._on_scrollbar_update(*self.content_canvas.yview())
 
     def _configure_styles(self) -> None:
         """Configure ttk styles to match a Win11 dark theme."""
@@ -528,10 +922,45 @@ class JeraldAC:
 
     def _build_ui(self) -> None:
         """Construct the JeraldAC user interface."""
-        outer = tk.Frame(self.root, bg=self.BG_MAIN, padx=18, pady=12)
-        outer.pack(fill=tk.BOTH, expand=True)
+        main_frame = tk.Frame(self.root, bg=self.BG_MAIN)
+        main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Top corner links: left ("Jersey Drush") and right ("v1.0.2")
+        scroll_frame = tk.Frame(main_frame, bg=self.BG_MAIN)
+        scroll_frame.pack(fill=tk.BOTH, expand=True)
+
+        self.content_canvas = tk.Canvas(
+            scroll_frame,
+            bg=self.BG_MAIN,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.scrollbar_canvas = tk.Canvas(
+            scroll_frame,
+            width=12,
+            bg=self.BG_MAIN,
+            highlightthickness=0,
+            borderwidth=0,
+            cursor="hand2",
+        )
+        self.content_canvas.configure(yscrollcommand=self._on_scrollbar_update)
+        self.scrollbar_canvas.pack(side=tk.RIGHT, fill=tk.Y)
+        self.content_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.scrollbar_canvas.bind("<Configure>", self._draw_scrollbar)
+        self.scrollbar_canvas.bind("<Button-1>", self._on_scrollbar_press)
+        self.scrollbar_canvas.bind("<B1-Motion>", self._on_scrollbar_motion)
+        self.scrollbar_canvas.bind("<ButtonRelease-1>", self._on_scrollbar_release)
+        self.scrollbar_canvas.bind("<Enter>", self._on_scrollbar_enter)
+        self.scrollbar_canvas.bind("<Leave>", self._on_scrollbar_leave)
+
+        outer = tk.Frame(self.content_canvas, bg=self.BG_MAIN, padx=18, pady=12)
+        self.content_window = self.content_canvas.create_window((0, 0), window=outer, anchor="nw")
+        outer.bind("<Configure>", self._update_scroll_region)
+        self.content_canvas.bind("<Configure>", self._resize_scroll_content)
+
+        footer = tk.Frame(main_frame, bg=self.BG_MAIN, padx=18)
+        footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 12))
+
+        # Top corner links: left ("Jersey Drush") and right ("v1.0.3")
         top_links_row = tk.Frame(outer, bg=self.BG_MAIN)
         top_links_row.pack(fill=tk.X, pady=(0, 4))
 
@@ -548,7 +977,7 @@ class JeraldAC:
 
         version_lbl = tk.Label(
             top_links_row,
-            text="v1.0.2",
+            text="v1.0.3",
             font=("Segoe UI", 8),
             fg=self.TEXT_SUBTLE,
             bg=self.BG_MAIN,
@@ -711,7 +1140,50 @@ class JeraldAC:
             font=("Segoe UI", 10),
         ).grid(row=1, column=3, sticky="w")
 
-        # Mouse button mode selection card
+        tk.Label(
+            interval_card,
+            text="Press Duration",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 6))
+
+        self.duration_sec_var = tk.StringVar(value="0")
+        self.duration_ms_var = tk.StringVar(value="50")
+
+        duration_sec_entry = ttk.Entry(
+            interval_card,
+            textvariable=self.duration_sec_var,
+            width=8,
+            style="Win11.TEntry",
+            justify="center",
+        )
+        duration_sec_entry.grid(row=3, column=0, padx=(0, 6))
+        tk.Label(
+            interval_card,
+            text="sec",
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 10),
+        ).grid(row=3, column=1, padx=(0, 16), sticky="w")
+
+        duration_ms_entry = ttk.Entry(
+            interval_card,
+            textvariable=self.duration_ms_var,
+            width=8,
+            style="Win11.TEntry",
+            justify="center",
+        )
+        duration_ms_entry.grid(row=3, column=2, padx=(0, 6))
+        tk.Label(
+            interval_card,
+            text="ms",
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 10),
+        ).grid(row=3, column=3, sticky="w")
+
+        # Input mode selection card
         mode_card = tk.Frame(
             outer,
             bg=self.BG_CARD,
@@ -724,11 +1196,45 @@ class JeraldAC:
 
         tk.Label(
             mode_card,
-            text="Mouse Button Mode",
+            text="Input Mode",
             bg=self.BG_CARD,
             fg=self.TEXT_SECONDARY,
             font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(0, 4))
+
+        self.input_mode_var = tk.StringVar(value="mouse")
+        input_modes = [
+            ("Mouse Only", "mouse"),
+            ("Keyboard Only", "keyboard"),
+            ("Mouse + Keyboard", "combined"),
+        ]
+        for label_text, mode_val in input_modes:
+            rb = Win11RadioButton(
+                mode_card,
+                text=label_text,
+                value=mode_val,
+                variable=self.input_mode_var,
+                icons=self.win11_icons,
+                bg=self.BG_CARD,
+                fg=self.TEXT_PRIMARY,
+                command=self._save_settings,
+            )
+            rb.pack(anchor="w")
+
+        tk.Label(
+            mode_card,
+            text="Mouse Buttons",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", pady=(8, 4))
+        tk.Label(
+            mode_card,
+            text="Used by Mouse Only and Mouse + Keyboard",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SUBTLE,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(0, 3))
 
         self.mode_var = tk.StringVar(value="left")
         modes = [
@@ -748,6 +1254,44 @@ class JeraldAC:
                 command=self._save_settings,
             )
             rb.pack(anchor="w")
+
+        click_key_row = tk.Frame(mode_card, bg=self.BG_CARD)
+        click_key_row.pack(fill=tk.X, pady=(4, 0))
+        tk.Label(
+            click_key_row,
+            text="Key:",
+            bg=self.BG_CARD,
+            fg=self.TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.click_key_label_var = tk.StringVar(value=format_key_tokens(self.click_key_tokens))
+        tk.Label(
+            click_key_row,
+            textvariable=self.click_key_label_var,
+            bg=self.BG_INPUT,
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI Semibold", 9),
+            padx=8,
+            pady=2,
+            wraplength=180,
+            justify=tk.LEFT,
+        ).pack(side=tk.LEFT)
+        self.click_key_btn = tk.Button(
+            click_key_row,
+            text="Choose Keys",
+            command=self.start_click_key_capture,
+            bg=self.ACCENT_BLUE,
+            fg="#FFFFFF",
+            activebackground=self.ACCENT_BLUE_ACTIVE,
+            activeforeground="#FFFFFF",
+            relief=tk.FLAT,
+            bd=0,
+            cursor="hand2",
+            font=("Segoe UI Semibold", 9),
+            padx=10,
+            pady=2,
+        )
+        self.click_key_btn.pack(side=tk.RIGHT)
 
         # Window behavior card (Always on Top)
         window_card = tk.Frame(
@@ -775,10 +1319,12 @@ class JeraldAC:
         # Save settings whenever interval fields change
         self.sec_var.trace_add("write", lambda *_: self._save_settings())
         self.ms_var.trace_add("write", lambda *_: self._save_settings())
+        self.duration_sec_var.trace_add("write", lambda *_: self._save_settings())
+        self.duration_ms_var.trace_add("write", lambda *_: self._save_settings())
 
         # Large Win11-style blue action button
         self.toggle_btn = tk.Button(
-            outer,
+            footer,
             text="Start Clicking",
             command=self._on_start_button_click,
             bg=self.ACCENT_BLUE,
@@ -799,6 +1345,11 @@ class JeraldAC:
         """Keep the window above all other windows when enabled."""
         try:
             self.root.attributes("-topmost", bool(enabled))
+            for row in self._shadow_overlay_rows:
+                row.attributes("-topmost", bool(enabled))
+            if self.root.state() == "normal" and self._footer_shadow_visible:
+                self._shadow_geometry = None
+                self._set_footer_shadow(True)
         except tk.TclError:
             pass
 
@@ -812,17 +1363,28 @@ class JeraldAC:
         self.hotkey_str = str(self.settings.get("hotkey", DEFAULT_SETTINGS["hotkey"]))
         self.sec_var.set(str(self.settings.get("sec", "0")))
         self.ms_var.set(str(self.settings.get("ms", "100")))
+        self.duration_sec_var.set(str(self.settings.get("duration_sec", "0")))
+        self.duration_ms_var.set(str(self.settings.get("duration_ms", "50")))
 
         mode = str(self.settings.get("mode", "left"))
         if mode not in ("left", "right", "both"):
             mode = "left"
         self.mode_var.set(mode)
 
+        input_mode = str(self.settings.get("input_mode", "mouse"))
+        if input_mode not in ("mouse", "keyboard", "combined"):
+            input_mode = "mouse"
+        self.input_mode_var.set(input_mode)
+
+        self.click_key_tokens = self._load_click_key_tokens()
+        self._refresh_click_key_label()
+
         topmost = bool(self.settings.get("always_on_top", False))
         self.always_on_top_var.set(topmost)
         self._apply_always_on_top(topmost)
 
         self._refresh_hotkey_labels()
+        self._save_settings()
 
     def _schedule_hotkey_label_refresh(self) -> None:
         """Coalesce UI label updates from the listener thread to avoid flooding Tk."""
@@ -884,14 +1446,58 @@ class JeraldAC:
         """Enter hotkey capture mode for a single key or key combination."""
         if self.is_running:
             self.stop_clicking()
+        if self.is_capturing_click_key:
+            with self._state_lock:
+                self.is_capturing_click_key = False
+                self._click_key_capture.clear()
+            self.click_key_btn.configure(text="Choose Keys", bg=self.ACCENT_BLUE)
+            self._refresh_click_key_label()
         with self._state_lock:
             self.is_capturing_hotkey = True
             self._capture_keys.clear()
             self._held_keys.clear()
             self._combo_triggered = False
             self._ui_refresh_pending = False
+            self._click_key_capture.clear()
         self.bind_btn.configure(text="Waiting...", bg=self.ACCENT_BLUE_ACTIVE)
         self._refresh_hotkey_labels()
+
+    def start_click_key_capture(self) -> None:
+        """Capture a set of keys pressed together as the keyboard click targets."""
+        if self.is_running:
+            self.stop_clicking()
+        if self.is_capturing_hotkey:
+            with self._state_lock:
+                self.is_capturing_hotkey = False
+                self._capture_keys.clear()
+            self.bind_btn.configure(text="Change Key", bg=self.ACCENT_BLUE)
+            self._refresh_hotkey_labels()
+        with self._state_lock:
+            self.is_capturing_click_key = True
+            self._click_key_capture.clear()
+            self._held_keys.clear()
+            self._combo_triggered = False
+        self.click_key_btn.configure(text="Release keys to save", bg=self.ACCENT_BLUE_ACTIVE)
+        self.click_key_label_var.set("Press key(s)...")
+
+    def _finish_click_key_capture(self, captured_keys: list[str]) -> None:
+        """Save the captured keyboard click targets."""
+        valid_keys = list(dict.fromkeys(
+            token for token in captured_keys if key_from_token(token) is not None
+        ))
+        if not valid_keys:
+            return
+        with self._state_lock:
+            self.click_key_tokens = valid_keys
+            self.is_capturing_click_key = False
+            self._click_key_capture.clear()
+        self.click_key_btn.configure(text="Choose Keys", bg=self.ACCENT_BLUE)
+        self._refresh_click_key_label()
+        self._save_settings()
+
+    def _refresh_click_key_label(self) -> None:
+        """Update the label for the selected keyboard click target."""
+        self.click_key_label_var.set(format_key_tokens(self.click_key_tokens))
 
     def _finish_hotkey_capture(self, captured_combo_str: str) -> None:
         """Save newly captured key/combination and exit capture mode."""
@@ -919,7 +1525,19 @@ class JeraldAC:
         total = sec + (ms / 1000.0)
         return max(0.005, total)
 
-    def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode) -> None:
+    def _get_duration_seconds(self) -> float:
+        """Parse the configured key or mouse-button hold duration."""
+        try:
+            sec = max(0.0, float(self.duration_sec_var.get().strip() or "0"))
+        except ValueError:
+            sec = 0.0
+        try:
+            ms = max(0.0, float(self.duration_ms_var.get().strip() or "0"))
+        except ValueError:
+            ms = 0.0
+        return sec + (ms / 1000.0)
+
+    def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         """Track held keys, capture combinations, or toggle clicking when matched."""
         token = normalize_key_token(key)
         if token is None:
@@ -927,15 +1545,24 @@ class JeraldAC:
 
         should_toggle = False
         should_refresh_capture = False
+        should_refresh_click_key = False
+        click_key_preview: list[str] = []
 
         with self._state_lock:
             was_held = token in self._held_keys
             self._held_keys.add(token)
 
-            if self.is_capturing_hotkey:
+            if token in self._generated_key_tokens:
+                pass
+            elif self.is_capturing_hotkey:
                 if token not in self._capture_keys:
                     self._capture_keys.add(token)
                     should_refresh_capture = True
+            elif self.is_capturing_click_key:
+                if token not in self._click_key_capture:
+                    self._click_key_capture.add(token)
+                    click_key_preview = sorted(self._click_key_capture, key=sort_key_token)
+                    should_refresh_click_key = True
             else:
                 required = parse_combo_tokens(self.hotkey_str)
                 if not was_held and required.issubset(self._held_keys) and not self._combo_triggered:
@@ -944,17 +1571,26 @@ class JeraldAC:
 
         if should_refresh_capture:
             self._schedule_hotkey_label_refresh()
+        elif should_refresh_click_key:
+            try:
+                self.root.after(
+                    0,
+                    lambda keys=click_key_preview: self.click_key_label_var.set(format_key_tokens(keys)),
+                )
+            except Exception:
+                pass
         elif should_toggle:
             try:
                 self.root.after(0, self.toggle_clicking)
             except Exception:
                 pass
 
-    def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode) -> None:
+    def _on_key_release(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         """Finalize captured key combination when keys are released."""
         token = normalize_key_token(key)
 
         combo_to_save: str | None = None
+        click_keys_to_save: list[str] | None = None
         with self._state_lock:
             if token is not None:
                 self._held_keys.discard(token)
@@ -965,10 +1601,22 @@ class JeraldAC:
 
             if self.is_capturing_hotkey and self._capture_keys and not self._held_keys:
                 combo_to_save = serialize_combo(self._capture_keys)
+            elif (
+                self.is_capturing_click_key
+                and token in self._click_key_capture
+                and not self._held_keys
+            ):
+                click_keys_to_save = sorted(self._click_key_capture, key=sort_key_token)
+                self.is_capturing_click_key = False
 
         if combo_to_save is not None:
             try:
                 self.root.after(0, lambda s=combo_to_save: self._finish_hotkey_capture(s))
+            except Exception:
+                pass
+        elif click_keys_to_save is not None:
+            try:
+                self.root.after(0, lambda keys=click_keys_to_save: self._finish_click_key_capture(keys))
             except Exception:
                 pass
 
@@ -988,12 +1636,21 @@ class JeraldAC:
 
     def start_clicking(self, initial_delay: float = 0.0) -> None:
         """Start the background autoclicker loop."""
-        if self.is_running or self.is_capturing_hotkey:
+        if self.is_running or self.is_capturing_hotkey or self.is_capturing_click_key:
             return
 
         self._save_settings()
         delay = self._get_interval_seconds()
+        duration = self._get_duration_seconds()
         mode = self.mode_var.get()
+        input_mode = self.input_mode_var.get()
+        press_mouse = input_mode in ("mouse", "combined")
+        press_keyboard = input_mode in ("keyboard", "combined")
+        click_keys = [
+            key
+            for token in self.click_key_tokens
+            if (key := key_from_token(token)) is not None
+        ] if press_keyboard else []
 
         self.is_running = True
         self.stop_event.clear()
@@ -1003,7 +1660,7 @@ class JeraldAC:
 
         self.click_thread = threading.Thread(
             target=self._click_loop,
-            args=(delay, mode, initial_delay),
+            args=(delay, mode, duration, click_keys, press_mouse, press_keyboard, initial_delay),
             daemon=True,
         )
         self.click_thread.start()
@@ -1016,23 +1673,72 @@ class JeraldAC:
         self.toggle_btn.configure(bg=self.ACCENT_BLUE)
         self._refresh_hotkey_labels()
 
-    def _click_loop(self, delay: float, mode: str, initial_delay: float = 0.0) -> None:
-        """Execute mouse clicks at the configured interval after an optional initial delay."""
+    def _click_loop(
+        self,
+        delay: float,
+        mode: str,
+        duration: float,
+        click_keys: list[keyboard.Key | keyboard.KeyCode],
+        press_mouse: bool,
+        press_keyboard: bool,
+        initial_delay: float = 0.0,
+    ) -> None:
+        """Press selected mouse buttons and keys, then repeat at the configured interval."""
         if initial_delay > 0.0 and self.stop_event.wait(initial_delay):
             return
 
         while not self.stop_event.is_set():
-            if mode == "left":
-                self.mouse_controller.click(mouse.Button.left, 1)
-            elif mode == "right":
-                self.mouse_controller.click(mouse.Button.right, 1)
-            elif mode == "both":
-                self.mouse_controller.press(mouse.Button.left)
-                self.mouse_controller.press(mouse.Button.right)
-                self.mouse_controller.release(mouse.Button.left)
-                self.mouse_controller.release(mouse.Button.right)
+            held_buttons: list[mouse.Button] = []
+            held_keys: list[tuple[str | None, keyboard.Key | keyboard.KeyCode]] = []
+            generated_key_tokens: set[str] = set()
+            try:
+                if press_mouse:
+                    if mode in ("left", "both"):
+                        self.mouse_controller.press(mouse.Button.left)
+                        held_buttons.append(mouse.Button.left)
+                    if mode in ("right", "both"):
+                        self.mouse_controller.press(mouse.Button.right)
+                        held_buttons.append(mouse.Button.right)
+                if press_keyboard:
+                    for click_key in click_keys:
+                        generated_key_token = normalize_key_token(click_key)
+                        if generated_key_token is not None:
+                            with self._state_lock:
+                                self._generated_key_tokens.add(generated_key_token)
+                            generated_key_tokens.add(generated_key_token)
+                        key_pressed = False
+                        try:
+                            self.keyboard_controller.press(click_key)
+                            key_pressed = True
+                        finally:
+                            if not key_pressed and generated_key_token is not None:
+                                with self._state_lock:
+                                    self._generated_key_tokens.discard(generated_key_token)
+                                generated_key_tokens.discard(generated_key_token)
+                        held_keys.append((generated_key_token, click_key))
 
-            if self.stop_event.wait(delay):
+                if duration > 0.0:
+                    self.stop_event.wait(duration)
+            finally:
+                release_error: Exception | None = None
+                for _, click_key in reversed(held_keys):
+                    try:
+                        self.keyboard_controller.release(click_key)
+                    except Exception as exc:
+                        if release_error is None:
+                            release_error = exc
+                with self._state_lock:
+                    self._generated_key_tokens.difference_update(generated_key_tokens)
+                for button in reversed(held_buttons):
+                    try:
+                        self.mouse_controller.release(button)
+                    except Exception as exc:
+                        if release_error is None:
+                            release_error = exc
+                if release_error is not None:
+                    raise release_error
+
+            if self.stop_event.is_set() or self.stop_event.wait(delay):
                 break
 
     def _on_close(self) -> None:
