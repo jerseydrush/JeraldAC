@@ -797,6 +797,33 @@ class JeraldAC:
 
         return row
 
+    def _position_shadow_overlay(
+        self,
+        row: tk.Toplevel,
+        x: int,
+        y: int,
+        width: int,
+    ) -> None:
+        """Move a shadow strip with the native window manager during window drags."""
+        user32 = ctypes.windll.user32
+        set_window_pos = user32.SetWindowPos
+        set_window_pos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        set_window_pos.restype = ctypes.c_int
+
+        hwnd = int(row.frame(), 0)
+        insert_after = ctypes.c_void_p(-1 if self.always_on_top_var.get() else 0)
+        flags = 0x0010 | 0x0200
+        if not set_window_pos(hwnd, insert_after, x, y, width, 1, flags):
+            raise ctypes.WinError()
+
     def _set_footer_shadow(self, visible: bool) -> None:
         """Fade the scrollable content into the app background above the button."""
         was_visible = self._footer_shadow_visible
@@ -842,13 +869,11 @@ class JeraldAC:
 
         geometry_changed = geometry != self._shadow_geometry
         for index, row in enumerate(self._shadow_overlay_rows):
-            if geometry_changed:
-                row.geometry(f"{width}x1+{x}+{y + index}")
             was_viewable = row.winfo_viewable()
             if not was_viewable:
                 row.deiconify()
             if geometry_changed or not was_viewable or not was_visible:
-                row.lift()
+                self._position_shadow_overlay(row, x, y + index, width)
         if geometry_changed:
             self._shadow_geometry = geometry
 
