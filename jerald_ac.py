@@ -799,7 +799,7 @@ class JeraldAC:
             self.snow.attributes("-alpha", 0.85)
             self.field = tk.Canvas(self.snow, bg=key, highlightthickness=0)
             self.field.pack(fill="both", expand=True)
-            self._position_snow()
+            self.snow.geometry(f"{self.root.winfo_width()}x{self.root.winfo_height()}")
             self.flakes = []
             for _ in range(45):
                 x = random.randrange(self.root.winfo_width())
@@ -815,10 +815,17 @@ class JeraldAC:
 
     def _position_snow(self):
         r = self.root
-        self.snow.geometry(f"{r.winfo_width()}x{r.winfo_height()}+{r.winfo_rootx()}+{r.winfo_rooty()}")
+        x, y = r.winfo_rootx(), r.winfo_rooty()
+        w, h = r.winfo_width(), r.winfo_height()
+        if not self.snow.winfo_ismapped():
+            self.snow.deiconify()
+        if (self.snow.winfo_rootx(), self.snow.winfo_rooty(),
+                self.snow.winfo_width(), self.snow.winfo_height()) != (x, y, w, h):
+            self._position_overlay(self.snow, x, y, w, h)
 
     def _animate_snow(self):
         if self.root.winfo_ismapped():
+            self._position_snow()
             for item, speed in self.flakes:
                 x, y, _, _ = self.field.coords(item)
                 if y >= self.root.winfo_height():
@@ -852,14 +859,15 @@ class JeraldAC:
 
         return row
 
-    def _position_shadow_overlay(
+    def _position_overlay(
         self,
         row: tk.Toplevel,
         x: int,
         y: int,
         width: int,
+        height: int,
     ) -> None:
-        """Move a shadow strip with the native window manager during window drags."""
+        """Keep the overlay aligned even during a native Windows move loop."""
         user32 = ctypes.windll.user32
         set_window_pos = user32.SetWindowPos
         set_window_pos.argtypes = [
@@ -876,7 +884,7 @@ class JeraldAC:
         hwnd = int(row.frame(), 0)
         insert_after = ctypes.c_void_p(-1 if self.always_on_top_var.get() else 0)
         flags = 0x0010 | 0x0200
-        if not set_window_pos(hwnd, insert_after, x, y, width, 1, flags):
+        if not set_window_pos(hwnd, insert_after, x, y, width, height, flags):
             raise ctypes.WinError()
 
     def _set_footer_shadow(self, visible: bool) -> None:
@@ -928,12 +936,12 @@ class JeraldAC:
             if not was_viewable:
                 row.deiconify()
             if geometry_changed or not was_viewable or not was_visible:
-                self._position_shadow_overlay(row, x, y + index, width)
+                self._position_overlay(row, x, y + index, width, 1)
         if geometry_changed:
             self._shadow_geometry = geometry
 
     def _on_root_configure(self, event: tk.Event) -> None:
-        if event.widget is self.root and self.snow:
+        if event.widget is self.root and self.snow and self.root.winfo_ismapped():
             self._position_snow()
         if event.widget is self.root and self._footer_shadow_visible:
             if self._shadow_restore_pending:
