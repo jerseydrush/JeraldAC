@@ -448,6 +448,7 @@ class JeraldAC:
         self.point = self.settings.get("point")
         self.picker = None
         self.snow = None
+        self.snow_restore_id = None
         self.is_running = False
         self.is_capturing_hotkey = False
         self.is_capturing_click_key = False
@@ -790,6 +791,9 @@ class JeraldAC:
     def _toggle_snow(self):
         if self.snow:
             self.root.after_cancel(self.snow_timer)
+            if self.snow_restore_id is not None:
+                self.root.after_cancel(self.snow_restore_id)
+                self.snow_restore_id = None
             self.snow.destroy()
             self.snow = None
         else:
@@ -808,6 +812,7 @@ class JeraldAC:
                 item = self.field.create_oval(x, y, x+size, y+size, fill="white", outline="")
                 self.flakes.append((item, size * random.uniform(0.35, 0.7)))
             self.snow.deiconify()
+            self._restore_snow()
             self._animate_snow()
         self.snow_btn.configure(bg=self.ACCENT_BLUE if self.snow else self.BG_MAIN)
         for row in self._shadow_overlay_rows:
@@ -822,6 +827,20 @@ class JeraldAC:
         if (self.snow.winfo_rootx(), self.snow.winfo_rooty(),
                 self.snow.winfo_width(), self.snow.winfo_height()) != (x, y, w, h):
             self._position_overlay(self.snow, x, y, w, h)
+
+    def _restore_snow(self):
+        self.snow_restore_id = None
+        if self.snow and self.root.state() == "normal":
+            self._position_snow()
+            self.snow.lift(self.root)
+            # Tk can recreate the native window on restore, losing its styles.
+            self._make_click_through(self.snow)
+            self.field.event_generate("<Expose>")
+
+    def _schedule_snow_restore(self):
+        if self.snow_restore_id is not None:
+            self.root.after_cancel(self.snow_restore_id)
+        self.snow_restore_id = self.root.after(150, self._restore_snow)
 
     def _animate_snow(self):
         if self.root.winfo_ismapped():
@@ -844,7 +863,11 @@ class JeraldAC:
         row.attributes("-topmost", bool(self.always_on_top_var.get()))
         row.attributes("-alpha", 0.0)
         row.update_idletasks()
+        self._make_click_through(row)
+        return row
 
+    @staticmethod
+    def _make_click_through(row):
         if sys.platform == "win32":
             user32 = ctypes.windll.user32
             hwnd = int(row.frame(), 0)
@@ -856,8 +879,6 @@ class JeraldAC:
             set_style.restype = ctypes.c_ssize_t
             ex_style = get_style(hwnd, -20)
             set_style(hwnd, -20, ex_style | 0x00080000 | 0x00000020 | 0x08000000)
-
-        return row
 
     def _position_overlay(
         self,
@@ -943,6 +964,7 @@ class JeraldAC:
     def _on_root_configure(self, event: tk.Event) -> None:
         if event.widget is self.root and self.snow and self.root.winfo_ismapped():
             self._position_snow()
+            self._schedule_snow_restore()
         if event.widget is self.root and self._footer_shadow_visible:
             if self._shadow_restore_pending:
                 if self.root.state() == "normal":
@@ -1502,6 +1524,7 @@ class JeraldAC:
             self.root.attributes("-topmost", bool(enabled))
             if self.snow:
                 self.snow.attributes("-topmost", bool(enabled))
+                self._schedule_snow_restore()
             for row in self._shadow_overlay_rows:
                 row.attributes("-topmost", bool(enabled))
             if self.root.state() == "normal" and self._footer_shadow_visible:
