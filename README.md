@@ -1,6 +1,6 @@
 # 🖱️ JeraldAC (Jerald Auto Clicker)
 
-[![Version](https://img.shields.io/badge/version-1.0.3-0067C0.svg)](https://github.com/jerseydrush/JeraldAC)
+[![Version](https://img.shields.io/badge/version-1.0.4-0067C0.svg)](https://github.com/jerseydrush/JeraldAC)
 [![License](https://img.shields.io/badge/license-MIT-white.svg)](LICENSE)
 
 [English](#english) • [Українська](#українська) • [Русский](#русский)
@@ -29,6 +29,7 @@ A lightweight, fast, and customizable desktop auto clicker built with Python, `t
   * **Left Click Only (LMB)** — standard left mouse button clicking.
   * **Right Click Only (RMB)** — standard right mouse button clicking.
   * **Both Simultaneously (LMB + RMB)** — presses and releases both mouse buttons together as closely as possible.
+  * Choose a fixed screen position with **Pick point**. Esc cancels and **Reset** restores clicking at the cursor. From December through February, ❄ toggles snowfall and a white footer shadow.
 - **Keyboard and Combined Input Modes:**
   * Choose **Mouse Only**, **Keyboard Only**, or **Mouse + Keyboard** as the input mode.
   * Use **Choose Keys** to capture one or more keys: hold them together, then release them to save the selection.
@@ -116,6 +117,7 @@ py -3.11 -m PyInstaller --noconsole --onefile --name JeraldAC --version-file ver
   * **Left Click Only (LMB)** — натискання лише лівої кнопки миші.
   * **Right Click Only (RMB)** — натискання лише правої кнопки миші.
   * **Both Simultaneously (LMB + RMB)** — одночасне натискання й відпускання обох кнопок.
+  * Виберіть точку на екрані через **Pick point**. Esc скасовує вибір, **Reset** повертає кліки за курсором. З грудня до кінця лютого ❄ перемикає сніг і білу тінь внизу.
 - **Режими клавіатури та комбінованого введення:**
   * Виберіть **Mouse Only**, **Keyboard Only** або **Mouse + Keyboard**.
   * Щоб задати клавіші, натисніть **Choose Keys**, затисніть потрібні клавіші разом і відпустіть їх.
@@ -200,6 +202,7 @@ py -3.11 -m PyInstaller --noconsole --onefile --name JeraldAC --version-file ver
   * **Left Click Only (LMB)** — клики только левой кнопкой мыши.
   * **Right Click Only (RMB)** — клики только правой кнопкой мыши.
   * **Both Simultaneously (LMB + RMB)** — одновременное нажатие и отпускание обеих кнопок мыши (ЛКМ + ПКМ).
+  * Нажмите **Pick point** и кликните по нужной точке экрана. Esc отменяет выбор, **Reset** возвращает клики по курсору. С декабря до конца февраля ❄ включает и выключает снег и белую тень внизу.
 - **Режим клавиатуры и комбинированного ввода:**
   * Выберите режим ввода **Mouse Only**, **Keyboard Only** или **Mouse + Keyboard**.
   * Нажмите **Choose Keys**, одновременно зажмите нужные клавиши и отпустите их, чтобы сохранить набор.

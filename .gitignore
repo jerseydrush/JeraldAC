@@ -1,2 +1,4 @@
 settings.json
-version_info.txt
+JeraldAC.spec
+__pycache__/
+build/

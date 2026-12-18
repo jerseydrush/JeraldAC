@@ -1,6 +1,8 @@
 import ctypes
 import json
 import os
+import random
+from datetime import date
 import sys
 import threading
 import tkinter as tk
@@ -443,6 +445,9 @@ class JeraldAC:
         self.settings = self._load_settings()
         self.hotkey_str: str = str(self.settings.get("hotkey", DEFAULT_SETTINGS["hotkey"]))
 
+        self.point = self.settings.get("point")
+        self.picker = None
+        self.snow = None
         self.is_running = False
         self.is_capturing_hotkey = False
         self.is_capturing_click_key = False
@@ -512,6 +517,10 @@ class JeraldAC:
                 with open(self.settings_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
+                    point = loaded.get("point")
+                    if (isinstance(point, list) and len(point) == 2
+                            and all(type(v) is int and -2**31 <= v < 2**31 for v in point)):
+                        data["point"] = tuple(point)
                     for key in (
                         "sec",
                         "ms",
@@ -562,6 +571,7 @@ class JeraldAC:
             "ms": self.ms_var.get().strip() or "100",
             "duration_sec": self.duration_sec_var.get().strip() or "0",
             "duration_ms": self.duration_ms_var.get().strip() or "0",
+            "point": self.point,
             "mode": self.mode_var.get(),
             "input_mode": self.input_mode_var.get(),
             "keyboard_key": self.click_key_tokens[0],
@@ -768,19 +778,64 @@ class JeraldAC:
         self._scrollbar_hovered = False
         self._draw_scrollbar()
 
-    def _create_shadow_overlay_row(self) -> tk.Toplevel:
-        """Create a click-through translucent strip for the Windows footer fade."""
+    def _check_season(self):
+        if date.today().month in (12, 1, 2):
+            self.snow_btn.pack(side=tk.RIGHT, padx=6)
+        else:
+            self.snow_btn.pack_forget()
+            if self.snow:
+                self._toggle_snow()
+        self.root.after(60000, self._check_season)
+
+    def _toggle_snow(self):
+        if self.snow:
+            self.root.after_cancel(self.snow_timer)
+            self.snow.destroy()
+            self.snow = None
+        else:
+            self.snow = self._create_overlay()
+            key = "#010203"
+            self.snow.attributes("-transparentcolor", key)
+            self.snow.attributes("-alpha", 0.85)
+            self.field = tk.Canvas(self.snow, bg=key, highlightthickness=0)
+            self.field.pack(fill="both", expand=True)
+            self._position_snow()
+            self.flakes = []
+            for _ in range(45):
+                x = random.randrange(self.root.winfo_width())
+                y = random.randrange(self.root.winfo_height())
+                size = random.choice((2, 3, 4))
+                item = self.field.create_oval(x, y, x+size, y+size, fill="white", outline="")
+                self.flakes.append((item, size * random.uniform(0.35, 0.7)))
+            self.snow.deiconify()
+            self._animate_snow()
+        self.snow_btn.configure(bg=self.ACCENT_BLUE if self.snow else self.BG_MAIN)
+        for row in self._shadow_overlay_rows:
+            row.configure(bg="white" if self.snow else self.BG_MAIN)
+
+    def _position_snow(self):
+        r = self.root
+        self.snow.geometry(f"{r.winfo_width()}x{r.winfo_height()}+{r.winfo_rootx()}+{r.winfo_rooty()}")
+
+    def _animate_snow(self):
+        if self.root.winfo_ismapped():
+            for item, speed in self.flakes:
+                x, y, _, _ = self.field.coords(item)
+                if y >= self.root.winfo_height():
+                    self.field.move(item, random.randrange(self.root.winfo_width()) - x, -y-5)
+                else:
+                    self.field.move(item, random.uniform(-0.45, 0.45), speed)
+        self.snow_timer = self.root.after(33, self._animate_snow)
+
+    def _create_overlay(self) -> tk.Toplevel:
+        """Create a click-through window for the footer or snow."""
         row = tk.Toplevel(self.root)
         row.withdraw()
         row.overrideredirect(True)
         row.transient(self.root)
-        row.configure(bg=self.BG_MAIN)
+        row.configure(bg="white" if self.snow else self.BG_MAIN)
         row.attributes("-topmost", bool(self.always_on_top_var.get()))
         row.attributes("-alpha", 0.0)
-        tk.Frame(row, bg=self.BG_MAIN, bd=0, highlightthickness=0).pack(
-            fill=tk.BOTH,
-            expand=True,
-        )
         row.update_idletasks()
 
         if sys.platform == "win32":
@@ -853,7 +908,7 @@ class JeraldAC:
         shadow_height = max(1, button_height // 2)
 
         while len(self._shadow_overlay_rows) < shadow_height:
-            self._shadow_overlay_rows.append(self._create_shadow_overlay_row())
+            self._shadow_overlay_rows.append(self._create_overlay())
         while len(self._shadow_overlay_rows) > shadow_height:
             self._shadow_overlay_rows.pop().destroy()
 
@@ -878,6 +933,8 @@ class JeraldAC:
             self._shadow_geometry = geometry
 
     def _on_root_configure(self, event: tk.Event) -> None:
+        if event.widget is self.root and self.snow:
+            self._position_snow()
         if event.widget is self.root and self._footer_shadow_visible:
             if self._shadow_restore_pending:
                 if self.root.state() == "normal":
@@ -985,7 +1042,7 @@ class JeraldAC:
         footer = tk.Frame(main_frame, bg=self.BG_MAIN, padx=18)
         footer.pack(side=tk.BOTTOM, fill=tk.X, pady=(0, 12))
 
-        # Top corner links: left ("Jersey Drush") and right ("v1.0.3")
+        # Top corner links: left ("Jersey Drush") and right ("v1.0.4")
         top_links_row = tk.Frame(outer, bg=self.BG_MAIN)
         top_links_row.pack(fill=tk.X, pady=(0, 4))
 
@@ -1002,13 +1059,20 @@ class JeraldAC:
 
         version_lbl = tk.Label(
             top_links_row,
-            text="v1.0.3",
+            text="v1.0.4",
             font=("Segoe UI", 8),
             fg=self.TEXT_SUBTLE,
             bg=self.BG_MAIN,
             anchor="ne",
         )
         version_lbl.pack(side=tk.RIGHT)
+        self.snow_btn = tk.Button(
+            top_links_row, text="❄", command=self._toggle_snow,
+            font=("Segoe UI Symbol", 12), bg=self.BG_MAIN, fg="#BDE7FF",
+            activebackground=self.ACCENT_BLUE, activeforeground="white",
+            bd=0, relief="flat", cursor="hand2", padx=5, pady=0,
+        )
+        self._check_season()
         self._bind_corner_link(version_lbl, "https://github.com/jerseydrush/JeraldAC/releases")
 
         # Centered banner image above controls
@@ -1280,6 +1344,22 @@ class JeraldAC:
             )
             rb.pack(anchor="w")
 
+        point_row = tk.Frame(mode_card, bg=self.BG_CARD)
+        point_row.pack(fill=tk.X, pady=(7, 4))
+        self.pick_btn = tk.Button(
+            point_row, text="Pick point", command=self._pick_point,
+            bg=self.ACCENT_BLUE, fg="white", relief="flat", bd=0, cursor="hand2",
+        )
+        self.pick_btn.pack(side=tk.LEFT)
+        self.reset_btn = tk.Button(
+            point_row, text="Reset", command=lambda: self._set_point(None),
+            bg=self.BG_INPUT, fg="white", relief="flat", bd=0, cursor="hand2",
+        )
+        self.reset_btn.pack(side=tk.RIGHT)
+        self.point_label = tk.Label(point_row, bg=self.BG_CARD, fg=self.TEXT_SECONDARY)
+        self.point_label.pack(expand=True)
+        self._show_point()
+
         click_key_row = tk.Frame(mode_card, bg=self.BG_CARD)
         click_key_row.pack(fill=tk.X, pady=(4, 0))
         tk.Label(
@@ -1366,10 +1446,54 @@ class JeraldAC:
         self.toggle_btn.bind("<Enter>", self._on_btn_enter)
         self.toggle_btn.bind("<Leave>", self._on_btn_leave)
 
+    def _show_point(self):
+        label = "At cursor" if self.point is None else f"X {self.point[0]}   Y {self.point[1]}"
+        self.point_label.configure(text=label)
+        self.reset_btn.configure(state="normal" if self.point and not self.is_running else "disabled")
+        self.pick_btn.configure(state="disabled" if self.is_running else "normal")
+
+    def _set_point(self, point):
+        self.point = point
+        self._show_point()
+        self._save_settings()
+
+    def _pick_point(self):
+        if self.is_running or self.picker or self.is_capturing_hotkey or self.is_capturing_click_key:
+            return
+        win = self.picker = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.configure(bg="black", cursor="crosshair")
+        win.attributes("-topmost", True)
+        win.attributes("-alpha", 0.25)
+        if sys.platform == "win32":
+            metric = ctypes.windll.user32.GetSystemMetrics
+            x, y, w, h = map(metric, (76, 77, 78, 79))
+        else:
+            x, y, w, h = 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        tk.Label(win, text="Click to select   •   Esc to cancel", font=("Segoe UI", 16),
+                 bg="black", fg="white").place(x=24-x, y=24-y)
+
+        def finish(event=None):
+            if event is not None:
+                self._set_point(tuple(self.mouse_controller.position))
+            win.destroy()
+            self.picker = None
+
+        win.bind("<ButtonRelease-1>", finish)
+        win.bind("<ButtonRelease-3>", lambda e: finish())
+        win.bind("<Escape>", lambda e: finish())
+        win.protocol("WM_DELETE_WINDOW", finish)
+        win.deiconify()
+        win.focus_force()
+
     def _apply_always_on_top(self, enabled: bool) -> None:
         """Keep the window above all other windows when enabled."""
         try:
             self.root.attributes("-topmost", bool(enabled))
+            if self.snow:
+                self.snow.attributes("-topmost", bool(enabled))
             for row in self._shadow_overlay_rows:
                 row.attributes("-topmost", bool(enabled))
             if self.root.state() == "normal" and self._footer_shadow_visible:
@@ -1548,7 +1672,7 @@ class JeraldAC:
             ms = 0.0
 
         total = sec + (ms / 1000.0)
-        return max(0.005, total)
+        return min(threading.TIMEOUT_MAX / 2, max(0.005, total))
 
     def _get_duration_seconds(self) -> float:
         """Parse the configured key or mouse-button hold duration."""
@@ -1560,7 +1684,7 @@ class JeraldAC:
             ms = max(0.0, float(self.duration_ms_var.get().strip() or "0"))
         except ValueError:
             ms = 0.0
-        return sec + (ms / 1000.0)
+        return min(threading.TIMEOUT_MAX / 2, sec + (ms / 1000.0))
 
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         """Track held keys, capture combinations, or toggle clicking when matched."""
@@ -1661,6 +1785,8 @@ class JeraldAC:
 
     def start_clicking(self, initial_delay: float = 0.0) -> None:
         """Start the background autoclicker loop."""
+        if self.picker or (self.click_thread and self.click_thread.is_alive()):
+            return
         if self.is_running or self.is_capturing_hotkey or self.is_capturing_click_key:
             return
 
@@ -1678,6 +1804,7 @@ class JeraldAC:
         ] if press_keyboard else []
 
         self.is_running = True
+        self._show_point()
         self.stop_event.clear()
         self.status_lbl.configure(fg=self.STATUS_ON)
         self.toggle_btn.configure(bg=self.ACCENT_BLUE_ACTIVE)
@@ -1689,11 +1816,22 @@ class JeraldAC:
             daemon=True,
         )
         self.click_thread.start()
+        self.root.after(100, self._check_worker, self.click_thread)
+
+    def _check_worker(self, worker):
+        if worker is self.click_thread and self.is_running:
+            if worker.is_alive():
+                self.root.after(100, self._check_worker, worker)
+            else:
+                self.stop_clicking()
 
     def stop_clicking(self) -> None:
         """Stop the background autoclicker loop."""
         self.is_running = False
         self.stop_event.set()
+        if self.click_thread:
+            self.click_thread.join(timeout=0.25)
+        self._show_point()
         self.status_lbl.configure(fg=self.STATUS_OFF)
         self.toggle_btn.configure(bg=self.ACCENT_BLUE)
         self._refresh_hotkey_labels()
@@ -1718,6 +1856,11 @@ class JeraldAC:
             generated_key_tokens: set[str] = set()
             try:
                 if press_mouse:
+                    if self.point is not None:
+                        self.mouse_controller.position = self.point
+                        if tuple(self.mouse_controller.position) != self.point:
+                            self.stop_event.set()
+                            return
                     if mode in ("left", "both"):
                         self.mouse_controller.press(mouse.Button.left)
                         held_buttons.append(mouse.Button.left)
@@ -1779,6 +1922,8 @@ class JeraldAC:
 
 def main() -> None:
     set_windows_app_id(APP_USER_MODEL_ID)
+    if sys.platform == "win32":
+        ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
     JeraldAC(root)
     root.mainloop()
