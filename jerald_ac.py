@@ -1055,7 +1055,8 @@ class JeraldAC:
             cursor="hand2",
         )
         self.content_canvas.configure(yscrollcommand=self._on_scrollbar_update)
-        self.scrollbar_canvas.pack(side=tk.RIGHT, fill=tk.Y)
+        # Keep the scrollbar inside the existing 18 px right margin.
+        self.scrollbar_canvas.place(relx=1, anchor="ne", relheight=1)
         self.content_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.scrollbar_canvas.bind("<Configure>", self._draw_scrollbar)
         self.scrollbar_canvas.bind("<Button-1>", self._on_scrollbar_press)
