@@ -24,6 +24,7 @@ DEFAULT_SETTINGS = {
     "keyboard_key": "Key.space",
     "hotkey": "Key.f6",
     "always_on_top": False,
+    "disable_hotkey_suppression": False,
 }
 
 MODIFIER_ALIAS_MAP = {
@@ -555,8 +556,9 @@ class JeraldAC:
                             data["mode"] = "left"
                         elif legacy_keyboard_with_mouse:
                             data["input_mode"] = "combined"
-                    if "always_on_top" in loaded and isinstance(loaded["always_on_top"], bool):
-                        data["always_on_top"] = loaded["always_on_top"]
+                    for key in ("always_on_top", "disable_hotkey_suppression"):
+                        if isinstance(loaded.get(key), bool):
+                            data[key] = loaded[key]
             except Exception:
                 pass
         return data
@@ -587,6 +589,7 @@ class JeraldAC:
             "keyboard_keys": self.click_key_tokens,
             "hotkey": getattr(self, "hotkey_str", DEFAULT_SETTINGS["hotkey"]),
             "always_on_top": always_on_top,
+            "disable_hotkey_suppression": self.disable_suppression,
         }
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
@@ -1460,6 +1463,18 @@ class JeraldAC:
         )
         topmost_cb.pack(anchor="w")
 
+        self.disable_suppression = bool(self.settings["disable_hotkey_suppression"])
+        self.disable_suppression_var = tk.BooleanVar(value=self.disable_suppression)
+        Win11CheckBox(
+            window_card,
+            text="Disable Hotkey Suppression",
+            variable=self.disable_suppression_var,
+            icons=self.win11_icons,
+            bg=self.BG_CARD,
+            fg=self.TEXT_PRIMARY,
+            command=self._on_suppression_toggle,
+        ).pack(anchor="w", pady=(4, 0))
+
         # Save settings whenever interval fields change
         self.sec_var.trace_add("write", lambda *_: self._save_settings())
         self.ms_var.trace_add("write", lambda *_: self._save_settings())
@@ -1541,6 +1556,10 @@ class JeraldAC:
                 self._set_footer_shadow(True)
         except tk.TclError:
             pass
+
+    def _on_suppression_toggle(self) -> None:
+        self.disable_suppression = self.disable_suppression_var.get()
+        self._save_settings()
 
     def _on_always_on_top_toggle(self) -> None:
         """Apply Always on Top state and save settings."""
@@ -1728,7 +1747,11 @@ class JeraldAC:
 
     def _drain_toggles(self):
         # Keep Tk calls out of the synchronous Windows keyboard hook.
-        while not self._toggle_requests.empty():
+        while True:
+            try:
+                self._toggle_requests.get_nowait()
+            except queue.Empty:
+                break
             self.toggle_clicking()
         self.root.after(10, self._drain_toggles)
 
@@ -1757,9 +1780,10 @@ class JeraldAC:
         modifiers = {"Key.ctrl", "Key.shift", "Key.alt", "Key.alt_gr", "Key.cmd"}
         if (token in required and token not in held
                 and required <= held | {token} and not (held & modifiers) - required):
-            self._suppressed_keys.add(vk)
             self._toggle_requests.put(None)
-            self.kb_listener.suppress_event()
+            if not self.disable_suppression:
+                self._suppressed_keys.add(vk)
+                self.kb_listener.suppress_event()
         # False skips pynput callbacks but still delivers the key to Windows.
         return False
 
