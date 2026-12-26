@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 import random
+import queue
 from datetime import date
 import sys
 import threading
@@ -500,7 +501,14 @@ class JeraldAC:
         )
 
         # Global keyboard listener for single-key or combination hotkey toggling and rebinding
+        self._physical_keys = {}
+        self._suppressed_keys = set()
+        self._toggle_requests = queue.SimpleQueue()
+        if sys.platform == "win32":
+            self._special_keys = {key.value.vk: key for key in keyboard.Key}
+            self.root.after(10, self._drain_toggles)
         self.kb_listener = keyboard.Listener(
+            win32_event_filter=self._filter_hotkey,
             on_press=self._on_key_press,
             on_release=self._on_key_release,
         )
@@ -1717,6 +1725,43 @@ class JeraldAC:
         except ValueError:
             ms = 0.0
         return min(threading.TIMEOUT_MAX / 2, sec + (ms / 1000.0))
+
+    def _drain_toggles(self):
+        # Keep Tk calls out of the synchronous Windows keyboard hook.
+        while not self._toggle_requests.empty():
+            self.toggle_clicking()
+        self.root.after(10, self._drain_toggles)
+
+    def _filter_hotkey(self, msg, data):
+        if data.flags & 0x10:  # LLKHF_INJECTED, including our own key presses
+            return False
+        vk = data.vkCode
+        if msg in (0x101, 0x105):  # WM_KEYUP, WM_SYSKEYUP
+            self._physical_keys.pop(vk, None)
+            if vk in self._suppressed_keys:
+                self._suppressed_keys.remove(vk)
+                self.kb_listener.suppress_event()
+            return self.is_capturing_hotkey or self.is_capturing_click_key
+        if vk in self._suppressed_keys:
+            self.kb_listener.suppress_event()
+        if vk in self._physical_keys:
+            return False
+
+        key = self._special_keys.get(vk) or keyboard.KeyCode.from_vk(vk)
+        token = normalize_key_token(key)
+        held = set(self._physical_keys.values())
+        self._physical_keys[vk] = token
+        if self.is_capturing_hotkey or self.is_capturing_click_key:
+            return True
+        required = parse_combo_tokens(self.hotkey_str)
+        modifiers = {"Key.ctrl", "Key.shift", "Key.alt", "Key.alt_gr", "Key.cmd"}
+        if (token in required and token not in held
+                and required <= held | {token} and not (held & modifiers) - required):
+            self._suppressed_keys.add(vk)
+            self._toggle_requests.put(None)
+            self.kb_listener.suppress_event()
+        # False skips pynput callbacks but still delivers the key to Windows.
+        return False
 
     def _on_key_press(self, key: keyboard.Key | keyboard.KeyCode | None) -> None:
         """Track held keys, capture combinations, or toggle clicking when matched."""
